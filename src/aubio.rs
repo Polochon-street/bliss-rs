@@ -7,7 +7,7 @@ use std::f32::consts::PI;
 
 /*
  * Timbral part
-*/
+ */
 
 /// Compute spectral centroid from FFT magnitudes (in bins)
 ///
@@ -266,7 +266,7 @@ impl PVoc {
 
 /*
  * Tempo part
-*/
+ */
 
 /// Phase Vocoder for Tempo Detection
 ///
@@ -1241,7 +1241,7 @@ impl BeatTracking {
 
 /*
  * Helper functions for silence detection
-*/
+ */
 
 /// Compute next power of two >= a
 /// Transcribed from aubio/src/mathutils.c:590-595
@@ -1277,7 +1277,7 @@ fn is_silence(data: &[f32], threshold: f32) -> bool {
 
 /*
  * Tempo Coordinator - Integrates all components
-*/
+ */
 
 /// Tempo detection coordinator
 /// Transcribed from aubio/src/tempo/tempo.c:32-54, 57-103, 166-230
@@ -1398,8 +1398,8 @@ impl Tempo {
                 self.dfframe[i] = self.dfframe[i + step];
             }
             // Zero out the last step samples
-            for i in (winlen - step)..winlen {
-                self.dfframe[i] = 0.0;
+            for d in self.dfframe.iter_mut().take(winlen).skip(winlen - step) {
+                *d = 0.;
             }
 
             self.blockpos = -1;

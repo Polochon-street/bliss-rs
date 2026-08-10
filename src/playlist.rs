@@ -5,63 +5,261 @@
 //! or with e.g. [dedup_playlist_custom_distance].
 //!
 //! They will yield different styles of playlists, so don't hesitate to
-//! experiment with them if the [default][crate::FeaturesVersion::distance_metric] does not suit you.
-use crate::{BlissError, BlissResult, Song, NUMBER_FEATURES};
+//! experiment with them if the [default][BuiltinMetric::Tuned] does not suit you.
+use crate::{Analysis, BlissError, BlissResult, FeaturesVersion, Song, NUMBER_FEATURES};
 use extended_isolation_forest::{Forest, ForestOptions};
 use ndarray::{Array, Array1, Array2, Axis};
 use ndarray_stats::QuantileExt;
 use noisy_float::prelude::*;
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
-/// Trait for creating a distance metric, measuring the distance to a set of vectors. If this
-/// metric requires any kind of training, this should be done in the build function so that the
-/// returned DistanceMetric instance is already trained and ready to use.
-///
-/// Currently, the best metric for measuring the distance to a set of songs is the extended
-/// isolation forest (implemented on [ForestOptions]). For measuring the distance to a single song,
-/// extended isolation forest doesn't work and [euclidean_distance] or [cosine_distance] are good
-/// options.
-pub trait DistanceMetricBuilder {
-    /// Build a distance metric that measures the distance to vectors.
-    fn build<'a>(&'a self, vectors: &[Array1<f32>]) -> Box<dyn DistanceMetric + 'a>;
+#[derive(Clone)]
+/// A structure holding a distance metric for a specific [FeaturesVersion],
+/// already fitted with initial seeds.
+pub struct FittedMetric {
+    features_version: FeaturesVersion,
+    /// Internal distance function, computed against the initial pool
+    distance: Arc<dyn Fn(&Analysis) -> f32 + Send + Sync>,
 }
 
-/// Measure the distance to a vector, from the vector(s) in the internal state of this metric.
-pub trait DistanceMetric {
-    /// Return the distance from the set of vectors that this metric was built from.
-    fn distance(&self, vector: &Array1<f32>) -> f32;
-}
+impl FittedMetric {
+    /// Return the [FeaturesVersion] of the scorer.
+    pub fn get_features_version(&self) -> FeaturesVersion {
+        self.features_version
+    }
 
-/// Convenience struct used for implementing DistanceMetric for plain functions.
-pub struct FunctionDistanceMetric<'a, F: Fn(&Array1<f32>, &Array1<f32>) -> f32> {
-    func: &'a F,
-    state: Vec<Array1<f32>>,
-}
+    /// Create a [FittedMetric] from a specific [FeaturesVersion] and
+    /// a distance metric.
+    pub fn new(
+        features_version: FeaturesVersion,
+        distance: impl Fn(&Analysis) -> f32 + Send + Sync + 'static,
+    ) -> Self {
+        FittedMetric {
+            features_version,
+            distance: Arc::new(distance),
+        }
+    }
 
-impl<F> DistanceMetricBuilder for F
-where
-    F: Fn(&Array1<f32>, &Array1<f32>) -> f32 + 'static,
-{
-    fn build<'a>(&'a self, vectors: &[Array1<f32>]) -> Box<dyn DistanceMetric + 'a> {
-        Box::new(FunctionDistanceMetric {
-            func: self,
-            state: vectors.iter().map(|s| s.to_owned()).collect(),
+    /// Compute the distance between the fitted metric and another song.
+    ///
+    /// Panics if the underlying analysis is not compatible with the analysis
+    /// the metric was fitted with.
+    ///
+    /// [FittedMetric::check_compatible] can beforehand be used to make sure the
+    /// call won't fail.
+    pub fn distance<T: Analyzed>(&self, other: T) -> f32 {
+        (self.distance)(other.analysis())
+    }
+
+    /// Helper method returning the features_version of a list of [Analysis].
+    ///
+    /// Return an error if the seeds do not have the same [FeaturesVersion].
+    fn features_version_of(seeds: &[&Analysis]) -> BlissResult<FeaturesVersion> {
+        let features_version = seeds
+            .first()
+            .ok_or_else(|| BlissError::ProviderError(String::from("empty initial pool")))?
+            .features_version;
+
+        match seeds
+            .iter()
+            .find(|s| s.features_version != features_version)
+        {
+            Some(other) => Err(BlissError::ProviderError(format!(
+                "cannot compare songs with different features version: {:?} and {:?}",
+                other.features_version, features_version,
+            ))),
+            None => Ok(features_version),
+        }
+    }
+
+    /// Given a set of [Analyzed] items, check if the underlying distance is compatible
+    /// with the FittedMetric's [FeaturesVersion].
+    pub fn check_compatible<T: Analyzed>(&self, seeds: &[T]) -> BlissResult<()> {
+        let features_version = self.get_features_version();
+
+        match seeds
+            .iter()
+            .find(|s| s.analysis().features_version != features_version)
+        {
+            Some(other) => Err(BlissError::ProviderError(format!(
+                "cannot compare songs with different features version: {:?} and {:?}",
+                other.analysis().features_version,
+                self.features_version,
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Given a set of initial seeds, and a distance function of the type
+    /// d(x, y) -> f32, create a FittedMetric that stores those seeds.
+    pub fn from_seeds_pairwise(
+        seeds: &[&Analysis],
+        distance: impl Fn(&Analysis, &Analysis) -> f32 + Send + Sync + 'static,
+    ) -> BlissResult<Self> {
+        let features_version = Self::features_version_of(seeds)?;
+
+        let seeds: Vec<Analysis> = seeds
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<Analysis>>();
+        let distance = Arc::new(move |a: &Analysis| seeds.iter().map(|s| distance(s, a)).sum());
+
+        Ok(FittedMetric {
+            features_version,
+            distance,
         })
     }
 }
 
-impl<F: Fn(&Array1<f32>, &Array1<f32>) -> f32 + 'static> DistanceMetric
-    for FunctionDistanceMetric<'_, F>
+/// A metric, holding the logic to both process seeds and computing
+/// the distance between seeds.
+pub trait Metric {
+    /// Return a [FittedMetric] using a provided set of initial seeds.
+    ///
+    /// Can be used to store the seeds, as well as handling a training step.
+    fn get_fitted_metric(&self, seeds: &[&Analysis]) -> BlissResult<FittedMetric>;
+}
+
+#[derive(Clone, Default)]
+/// Pre-implemented distance metrics.
+pub enum BuiltinMetric {
+    /// The default distance metric, that should give the best results on most libraries.
+    /// Use if in doubt.
+    #[default]
+    Tuned,
+    /// A simple Euclidean distance metric.
+    Euclidean,
+    /// A simple cosine distance metric.
+    Cosine,
+    /// A custom, weighted distance metric. Use if you want to customize
+    /// the impact each song's component (timbre, rhythm, etc) has.
+    Weighted(Array2<f32>),
+    /// An extended isolation Forest algorithm, trained on seeds. Works only
+    /// for multiple initial songs.
+    Forest(ForestOptions),
+}
+
+impl Metric for BuiltinMetric {
+    fn get_fitted_metric(&self, seeds: &[&Analysis]) -> BlissResult<FittedMetric> {
+        match self {
+            BuiltinMetric::Euclidean => FittedMetric::from_seeds_pairwise(seeds, |a, b| {
+                euclidean_distance(&a.as_arr1(), &b.as_arr1())
+            }),
+            BuiltinMetric::Cosine => FittedMetric::from_seeds_pairwise(seeds, |a, b| {
+                cosine_distance(&a.as_arr1(), &b.as_arr1())
+            }),
+            BuiltinMetric::Tuned => {
+                let version = FittedMetric::features_version_of(seeds)?;
+                let m = version.feature_weights();
+                FittedMetric::from_seeds_pairwise(seeds, move |a, b| {
+                    mahalanobis_distance(&a.as_arr1(), &b.as_arr1(), &m)
+                })
+            }
+            BuiltinMetric::Weighted(m) => {
+                let features_version_count =
+                    FittedMetric::features_version_of(seeds)?.feature_count();
+
+                let m_dimension = m.dim();
+
+                if m_dimension != (features_version_count, features_version_count) {
+                    return Err(BlissError::ProviderError(
+                        format!("provided distance matrix size ({m_dimension:?}) is different from input seeds' feature number ({features_version_count:?})"))
+                    );
+                }
+
+                let m = m.to_owned();
+
+                FittedMetric::from_seeds_pairwise(seeds, move |a, b| {
+                    mahalanobis_distance(&a.as_arr1(), &b.as_arr1(), &m)
+                })
+            }
+            BuiltinMetric::Forest(options) => {
+                let version = FittedMetric::features_version_of(seeds)?;
+
+                if version != FeaturesVersion::LATEST {
+                    return Err(BlissError::ProviderError(
+                        format!("the isolation forest distance can only be used with the latest features version. Found version {version:?}"))
+                    );
+                }
+
+                let training_data = &*seeds
+                    .iter()
+                    .map(|s| feature_array1_to_array(&s.as_arr1()))
+                    .collect::<Vec<_>>();
+
+                let mut opts = options.clone();
+                if options.sample_size > seeds.len() {
+                    opts.sample_size = options.sample_size.min(seeds.len());
+                }
+                let forest = Forest::from_slice(training_data, &opts).map_err(|e| {
+                    BlissError::ProviderError(format!("could not train the forest: {:?}", e))
+                })?;
+                let distance =
+                    move |a: &Analysis| forest.score(&feature_array1_to_array(&a.as_arr1())) as f32;
+                Ok(FittedMetric::new(version, distance))
+            }
+        }
+    }
+}
+
+/// A component that has an [Analysis] attached to it (usually a song).
+pub trait Analyzed {
+    /// Returns the item's analysis.
+    fn analysis(&self) -> &Analysis;
+}
+
+impl Analyzed for Analysis {
+    fn analysis(&self) -> &Analysis {
+        self
+    }
+}
+
+impl Analyzed for Song {
+    fn analysis(&self) -> &Analysis {
+        &self.analysis
+    }
+}
+
+impl<T: Analyzed + ?Sized> Analyzed for &T {
+    fn analysis(&self) -> &Analysis {
+        (**self).analysis()
+    }
+}
+
+impl<T: Analyzed + ?Sized> Analyzed for Box<T> {
+    fn analysis(&self) -> &Analysis {
+        (**self).analysis()
+    }
+}
+
+impl<T: Analyzed + ?Sized> Analyzed for Arc<T> {
+    fn analysis(&self) -> &Analysis {
+        (**self).analysis()
+    }
+}
+
+impl<T: Analyzed + ?Sized> Analyzed for Rc<T> {
+    fn analysis(&self) -> &Analysis {
+        (**self).analysis()
+    }
+}
+
+impl<F> Metric for F
+where
+    F: Fn(&Array1<f32>, &Array1<f32>) -> f32 + Send + Sync + Clone + 'static,
 {
-    fn distance(&self, vector: &Array1<f32>) -> f32 {
-        self.state.iter().map(|v| (self.func)(v, vector)).sum()
+    fn get_fitted_metric(&self, seeds: &[&Analysis]) -> BlissResult<FittedMetric> {
+        let distance_function = self.clone();
+        FittedMetric::from_seeds_pairwise(seeds, move |a, b| {
+            distance_function(&a.as_arr1(), &b.as_arr1())
+        })
     }
 }
 
 /// Return the [euclidean
 /// distance](https://en.wikipedia.org/wiki/Euclidean_distance#Higher_dimensions)
 /// between two vectors. Simple, but does not necessarily result in the best playlists.
-/// See [crate::FeaturesVersion::distance_metric] for the recommended weighted alternative.
+/// See [BuiltinMetric::Tuned] for the recommended weighted alternative.
 pub fn euclidean_distance(a: &Array1<f32>, b: &Array1<f32>) -> f32 {
     // Could be any square symmetric positive semi-definite matrix;
     // just no metric learning has been done yet.
@@ -78,63 +276,11 @@ pub fn cosine_distance(a: &Array1<f32>, b: &Array1<f32>) -> f32 {
     1. - similarity
 }
 
-/// Return a Mahalanobis distance function, usable with the "standard"
-/// playlist-making functions provided here such as [closest_to_songs] and
-/// [song_to_song].
-///
-/// # Arguments
-///
-/// * `m`: a matrix representing the weights of the different features.
-///
-/// # Usage
-///
-/// ```
-/// use bliss_audio::{Song, Analysis, NUMBER_FEATURES, FeaturesVersion};
-/// use bliss_audio::playlist::{closest_to_songs, mahalanobis_distance_builder};
-/// use ndarray::Array2;
-///
-/// // Songs here for the example; in reality, they would be analyzed or
-/// // pulled from a database.
-/// let first_song = Song {
-///     path: "path-to-first".into(),
-///         analysis: Analysis::new(vec![
-///             1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.,
-///               1., 1.
-///         ], FeaturesVersion::LATEST).unwrap(),
-///         ..Default::default()
-///     };
-/// let second_song = Song {
-///     path: "path-to-second".into(),
-///     analysis: Analysis::new(vec![
-///         1.5, 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.,
-///           1., 1.
-///     ], FeaturesVersion::LATEST).unwrap(),
-///     ..Default::default()
-/// };
-///
-/// let third_song = Song {
-///     path: "path-to-third".into(),
-///     analysis: Analysis::new(vec![
-///         2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 2., 1.9, 1., 1., 1., 1.,
-///           1., 1.
-///     ], FeaturesVersion::LATEST).unwrap(),
-///     ..Default::default()
-/// };
-/// // The weights of the features, here, equal to the identity matrix, i.e.,
-/// // it represents the euclidean distance.
-/// let m = Array2::eye(NUMBER_FEATURES);
-/// let distance = mahalanobis_distance_builder(m);
-/// let playlist = closest_to_songs(&[first_song], &[second_song, third_song], &distance).collect::<Vec<_>>();
-/// ```
-pub fn mahalanobis_distance_builder(m: Array2<f32>) -> impl Fn(&Array1<f32>, &Array1<f32>) -> f32 {
-    move |a: &Array1<f32>, b: &Array1<f32>| mahalanobis_distance(a, b, &m)
-}
-
 /// Returns the Mahalanobis distance between two vectors, also the weighted
 /// distance between those two vectors. The weight is made according to the
 /// distance matrix m.
 /// In most cases, building a Mahalanobis distance function using
-/// [mahalanobis_distance_builder] and using it makes more sense, since it
+/// [BuiltinMetric::Weighted] and using it makes more sense, since it
 /// makes it usable with the other provided functions such as [closest_to_songs]
 /// and [song_to_song].
 pub fn mahalanobis_distance(a: &Array1<f32>, b: &Array1<f32>, m: &Array2<f32>) -> f32 {
@@ -161,7 +307,7 @@ pub fn mahalanobis_distance(a: &Array1<f32>, b: &Array1<f32>, m: &Array2<f32>) -
 ///
 /// ```
 /// use ndarray::{arr1, Array2};
-/// use bliss_audio::playlist::{variance_based_weight_matrix, mahalanobis_distance_builder};
+/// use bliss_audio::playlist::variance_based_weight_matrix;
 ///
 /// let seed1 = arr1(&[0.3, 0.8, 0.5]);
 /// let seed2 = arr1(&[0.3, 0.2, 0.5]);
@@ -227,79 +373,59 @@ fn feature_array1_to_array(f: &Array1<f32>) -> [f32; NUMBER_FEATURES] {
         .expect("Couldn't convert slice to array")
 }
 
-impl DistanceMetricBuilder for ForestOptions {
-    fn build(&self, vectors: &[Array1<f32>]) -> Box<dyn DistanceMetric> {
-        let a = &*vectors
-            .iter()
-            .map(feature_array1_to_array)
-            .collect::<Vec<_>>();
-
-        if self.sample_size > vectors.len() {
-            let mut opts = self.clone();
-            opts.sample_size = self.sample_size.min(vectors.len());
-            Box::new(Forest::from_slice(a, &opts).unwrap())
-        } else {
-            Box::new(Forest::from_slice(a, self).unwrap())
-        }
-    }
-}
-
-impl DistanceMetric for Forest<f32, NUMBER_FEATURES> {
-    fn distance(&self, vector: &Array1<f32>) -> f32 {
-        self.score(&feature_array1_to_array(vector)) as f32
-    }
-}
-
 /// Return a playlist made of songs as close as possible to `initial_songs` from
-/// the pool of songs in `candidate_songs`, using `metric_builder` to build a metric
-/// to quantify the distance between songs.
-pub fn closest_to_songs<'a, T: AsRef<Song> + Clone + 'a>(
+/// the pool of songs in `candidate_songs`, using `metric` to quantify the distance
+/// between songs.
+pub fn closest_to_songs<T: Analyzed + Clone>(
     initial_songs: &[T],
     candidate_songs: &[T],
-    metric_builder: &'a dyn DistanceMetricBuilder,
-) -> impl Iterator<Item = T> + 'a {
+    metric: impl Metric,
+) -> BlissResult<impl Iterator<Item = T>> {
     let initial_songs = initial_songs
         .iter()
-        .map(|c| c.as_ref().analysis.as_arr1())
+        .map(|c| c.analysis())
         .collect::<Vec<_>>();
-    let metric = metric_builder.build(&initial_songs);
+    let scorer = metric.get_fitted_metric(initial_songs.as_slice())?;
+    scorer.check_compatible(candidate_songs)?;
     let mut candidate_songs = candidate_songs.to_vec();
-    candidate_songs
-        .sort_by_cached_key(|song| n32(metric.distance(&song.as_ref().analysis.as_arr1())));
-    candidate_songs.into_iter()
+    candidate_songs.sort_by_cached_key(|song| n32((scorer.distance)(song.analysis())));
+    Ok(candidate_songs.into_iter())
 }
 
-struct SongToSongIterator<'a, T: AsRef<Song> + Clone> {
+struct SongToSongIterator<T: Analyzed + Clone, M: Metric> {
     pool: Vec<T>,
-    vectors: Vec<Array1<f32>>,
-    metric_builder: &'a dyn DistanceMetricBuilder,
+    metric: M,
+    fitted_metric: FittedMetric,
 }
 
-impl<T: AsRef<Song> + Clone> Iterator for SongToSongIterator<'_, T> {
+impl<T: Analyzed + Clone, M: Metric> Iterator for SongToSongIterator<T, M> {
     type Item = T;
 
+    // The first call to `next` will use the pre-fitted metric with the initial songs.
+    //
+    // Subsequent ones will just fit it against the next song in the pool.
     fn next(&mut self) -> Option<T> {
         if self.pool.is_empty() {
             return None;
         }
-        let metric = self.metric_builder.build(&self.vectors);
         let distances: Array1<f32> = Array::from_shape_fn(self.pool.len(), |j| {
-            metric.distance(&self.pool[j].as_ref().analysis.as_arr1())
+            (self.fitted_metric.distance)(self.pool[j].analysis())
         });
+
         let idx = distances.argmin().unwrap();
-        // TODO instead of having a vector that's of size n and then
-        // size 1 all the time, find a clever solution on iterator init
-        // or something
-        self.vectors.clear();
         let song = self.pool.remove(idx);
-        self.vectors.push(song.as_ref().analysis.as_arr1());
+        self.fitted_metric = self
+            .metric
+            .get_fitted_metric(&[song.analysis()])
+            .expect("failed to fit the metric in the SongToSongIterator.");
         Some(song)
     }
 }
 
 /// Return an iterator of sorted songs from `candidate_songs` using
-/// `metric_builder` to build a metric to quantify the distance between songs,
+/// `metric` to build a metric to quantify the distance between songs,
 /// ordering by the smallest distance between each song.
+/// Does NOT work with [BuiltinMetric::Forest].
 ///
 /// If the generated playlist is `[song1, song2, song3, song4]`, it means
 /// song2 is closest to song1, song3 is closest to song2, and song4 is closest
@@ -307,22 +433,30 @@ impl<T: AsRef<Song> + Clone> Iterator for SongToSongIterator<'_, T> {
 ///
 /// Note that this has a tendency to go from one style to the other very fast,
 /// and it can be slow on big libraries.
-pub fn song_to_song<'a, T: AsRef<Song> + Clone + 'a>(
+///
+/// # Panics
+/// Panic if the metric is not compatible with a specific song's value.
+/// Also panic if the distance metric needs more than one seed song at a time,
+/// since it will try to build the following iterations from the last song.
+pub fn song_to_song<T: Analyzed + Clone>(
     initial_songs: &[T],
     candidate_songs: &[T],
-    metric_builder: &'a dyn DistanceMetricBuilder,
-) -> impl Iterator<Item = T> + 'a {
+    metric: impl Metric,
+) -> BlissResult<impl Iterator<Item = T>> {
     let vectors = initial_songs
         .iter()
-        .map(|s| s.as_ref().analysis.as_arr1())
+        .map(|s| s.analysis())
         .collect::<Vec<_>>();
-    let pool = candidate_songs.to_vec();
+
+    let fitted_metric = metric.get_fitted_metric(&vectors)?;
+    fitted_metric.check_compatible(candidate_songs)?;
+
     let iterator = SongToSongIterator {
-        vectors,
-        metric_builder,
-        pool,
+        metric,
+        pool: candidate_songs.to_vec(),
+        fitted_metric,
     };
-    iterator.into_iter()
+    Ok(iterator.into_iter())
 }
 
 /// Remove duplicate songs from a playlist.
@@ -340,11 +474,11 @@ pub fn song_to_song<'a, T: AsRef<Song> + Clone + 'a>(
 /// # Returns
 ///
 /// An Iterator over the deduplicated songs.
-pub fn dedup_playlist<'a, T: AsRef<Song>>(
-    playlist: impl Iterator<Item = T> + 'a,
+pub fn dedup_playlist<T: AsRef<Song>>(
+    playlist: impl Iterator<Item = T>,
     distance_threshold: Option<f32>,
-) -> impl Iterator<Item = T> + 'a {
-    dedup_playlist_custom_distance(playlist, distance_threshold, &euclidean_distance)
+) -> impl Iterator<Item = T> {
+    dedup_playlist_custom_distance(playlist, distance_threshold, BuiltinMetric::Euclidean)
 }
 
 /// Remove duplicate songs from a playlist, using a custom distance
@@ -359,16 +493,20 @@ pub fn dedup_playlist<'a, T: AsRef<Song>>(
 /// * `playlist`: The playlist to remove duplicates from.
 /// * `distance_threshold`: The distance threshold under which two songs are
 ///   considered identical. If `None`, a default value of 0.05 will be used.
-/// * `distance`: A custom distance metric.
+/// * `metric`: A custom distance metric.
 ///
 /// # Returns
 ///
 /// An Iterator over the deduplicated songs.
-pub fn dedup_playlist_custom_distance<'a, T: AsRef<Song>>(
-    playlist: impl Iterator<Item = T> + 'a,
+///
+/// # Panics
+///
+/// Panic if the playlist is made of songs with different [FeaturesVersion].
+pub fn dedup_playlist_custom_distance<T: AsRef<Song>>(
+    playlist: impl Iterator<Item = T>,
     distance_threshold: Option<f32>,
-    metric_builder: &'a dyn DistanceMetricBuilder,
-) -> impl Iterator<Item = T> + 'a {
+    metric: impl Metric,
+) -> impl Iterator<Item = T> {
     let mut peekable = playlist.peekable();
     let final_iterator = std::iter::from_fn(move || {
         if let Some(s1) = peekable.next() {
@@ -376,9 +514,11 @@ pub fn dedup_playlist_custom_distance<'a, T: AsRef<Song>>(
                 if let Some(s2) = peekable.peek() {
                     let s1_ref = s1.as_ref();
                     let s2_ref = s2.as_ref();
-                    let vector = [s1_ref.analysis.as_arr1()];
-                    let metric = metric_builder.build(&vector);
-                    let is_same = n32(metric.distance(&s2_ref.analysis.as_arr1()))
+                    let vector = [&s1_ref.analysis];
+                    let scorer = metric
+                        .get_fitted_metric(&vector)
+                        .expect("tried to build a playlist from different analyses versions.");
+                    let is_same = n32((scorer.distance)(&s2_ref.analysis))
                         < distance_threshold.unwrap_or(0.05)
                         || (s1_ref.title.is_some()
                             && s2_ref.title.is_some()
@@ -503,6 +643,12 @@ mod test {
         }
     }
 
+    impl Analyzed for CustomSong {
+        fn analysis(&self) -> &Analysis {
+            &self.bliss_song.analysis()
+        }
+    }
+
     #[test]
     fn test_dedup_playlist_custom_distance() {
         let first_song = Song {
@@ -594,7 +740,7 @@ mod test {
             fifth_song.to_owned(),
         ];
         let playlist =
-            dedup_playlist_custom_distance(playlist.into_iter(), None, &euclidean_distance)
+            dedup_playlist_custom_distance(playlist.into_iter(), None, BuiltinMetric::Euclidean)
                 .collect::<Vec<_>>();
         assert_eq!(
             playlist,
@@ -612,9 +758,12 @@ mod test {
             fourth_song.to_owned(),
             fifth_song.to_owned(),
         ];
-        let playlist =
-            dedup_playlist_custom_distance(playlist.into_iter(), Some(20.), &euclidean_distance)
-                .collect::<Vec<_>>();
+        let playlist = dedup_playlist_custom_distance(
+            playlist.into_iter(),
+            Some(20.),
+            BuiltinMetric::Euclidean,
+        )
+        .collect::<Vec<_>>();
         assert_eq!(playlist, vec![first_song.to_owned()]);
         let playlist = vec![
             first_song.to_owned(),
@@ -679,7 +828,7 @@ mod test {
             fifth_song.to_owned(),
         ];
         let playlist =
-            dedup_playlist_custom_distance(playlist.into_iter(), None, &euclidean_distance)
+            dedup_playlist_custom_distance(playlist.into_iter(), None, BuiltinMetric::Euclidean)
                 .collect::<Vec<_>>();
         assert_eq!(
             playlist,
@@ -698,7 +847,7 @@ mod test {
             fifth_song.to_owned(),
         ];
         let playlist =
-            dedup_playlist_custom_distance(playlist.into_iter(), Some(20.), &cosine_distance)
+            dedup_playlist_custom_distance(playlist.into_iter(), Some(0.1), BuiltinMetric::Cosine)
                 .collect::<Vec<_>>();
         assert_eq!(playlist, vec![first_song.to_owned()]);
         let playlist = vec![
@@ -800,8 +949,9 @@ mod test {
             &second_song,
             &fourth_song,
         ];
-        let songs =
-            song_to_song(&[&first_song], &mut songs, &euclidean_distance).collect::<Vec<_>>();
+        let songs = song_to_song(&[&first_song], &mut songs, BuiltinMetric::Euclidean)
+            .unwrap()
+            .collect::<Vec<_>>();
         assert_eq!(
             songs,
             vec![
@@ -842,8 +992,9 @@ mod test {
             &second_song,
         ];
 
-        let songs =
-            song_to_song(&[&first_song], &mut songs, &euclidean_distance).collect::<Vec<_>>();
+        let songs = song_to_song(&[&first_song], &mut songs, BuiltinMetric::Euclidean)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         assert_eq!(
             songs,
@@ -855,6 +1006,56 @@ mod test {
                 &fourth_song,
             ],
         );
+    }
+
+    #[test]
+    fn test_tuned_distance() {
+        for &features_version in &[FeaturesVersion::Version1, FeaturesVersion::Version2] {
+            let first_analysis =
+                Analysis::new(vec![1.; features_version.feature_count()], features_version)
+                    .unwrap();
+            let second_analysis =
+                Analysis::new(vec![2.; features_version.feature_count()], features_version)
+                    .unwrap();
+
+            let tuned_distance = BuiltinMetric::Tuned
+                .get_fitted_metric(&[&first_analysis])
+                .unwrap();
+            let expected = mahalanobis_distance(
+                &first_analysis.as_arr1(),
+                &second_analysis.as_arr1(),
+                &first_analysis.features_version.feature_weights(),
+            );
+
+            let not_expected =
+                euclidean_distance(&first_analysis.as_arr1(), &second_analysis.as_arr1());
+
+            assert_eq!(tuned_distance.distance(&second_analysis), expected);
+            assert!(not_expected != tuned_distance.distance(&second_analysis));
+        }
+    }
+
+    #[test]
+    fn test_tuned_distance_error() {
+        let first_analysis = Analysis::new(
+            vec![1.; FeaturesVersion::Version1.feature_count()],
+            FeaturesVersion::Version1,
+        )
+        .unwrap();
+        let second_analysis = Analysis::new(
+            vec![2.; FeaturesVersion::LATEST.feature_count()],
+            FeaturesVersion::LATEST,
+        )
+        .unwrap();
+
+        assert!(BuiltinMetric::Tuned
+            .get_fitted_metric(&[&first_analysis, &second_analysis])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(
+                "cannot compare songs with different features version: Version2 and Version1"
+            ));
     }
 
     #[test]
@@ -941,8 +1142,9 @@ mod test {
             &second_song,
             &third_song,
         ];
-        let playlist: Vec<_> =
-            closest_to_songs(&[&first_song], &songs, &euclidean_distance).collect();
+        let playlist: Vec<_> = closest_to_songs(&[&first_song], &songs, BuiltinMetric::Euclidean)
+            .unwrap()
+            .collect();
         assert_eq!(
             playlist,
             [
@@ -991,7 +1193,9 @@ mod test {
         ];
 
         let playlist: Vec<_> =
-            closest_to_songs(&[&first_song], &mut songs, &euclidean_distance).collect();
+            closest_to_songs(&[&first_song], &mut songs, BuiltinMetric::Euclidean)
+                .unwrap()
+                .collect();
 
         assert_eq!(
             playlist,
@@ -1019,8 +1223,7 @@ mod test {
                 1., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
             ]);
 
-        let distance = mahalanobis_distance_builder(m);
-        assert_eq!(distance(&a, &b), 1.);
+        assert_eq!(mahalanobis_distance(&a, &b, &m), 1.);
     }
 
     #[test]
@@ -1066,13 +1269,13 @@ mod test {
                 1.0, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
                 0., 0., 0.,
             ]);
-        let distance = mahalanobis_distance_builder(m);
 
         let playlist = closest_to_songs(
             &[first_song.clone()],
             &[third_song.clone(), second_song.clone()],
-            &distance,
+            BuiltinMetric::Weighted(m),
         )
+        .unwrap()
         .collect::<Vec<_>>();
         assert_eq!(playlist, vec![second_song, third_song,]);
     }
@@ -1652,8 +1855,9 @@ mod test {
         let playlist: Vec<_> = closest_to_songs(
             &mozart_piano_19.iter().collect::<Vec<&Song>>(),
             &mut songs,
-            &opts,
+            BuiltinMetric::Forest(opts),
         )
+        .unwrap()
         .collect();
         for e in &kind_of_blue {
             assert!(playlist[playlist.len() - 5..].contains(&e));
@@ -1762,5 +1966,187 @@ mod test {
                 "seed feature vectors must not be empty",
             ))),
         );
+    }
+
+    #[test]
+    fn test_fitted_metric_error_obsolete_forest() {
+        let opts = ForestOptions {
+            n_trees: 1000,
+            sample_size: 200,
+            max_tree_depth: None,
+            extension_level: 10,
+        };
+
+        let metric = BuiltinMetric::Forest(opts);
+
+        let analysis = Analysis::new(
+            vec![0.; FeaturesVersion::Version1.feature_count()],
+            FeaturesVersion::Version1,
+        )
+        .unwrap();
+
+        assert!(metric
+            .get_fitted_metric(&[&analysis])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("forest distance can only be used with the latest features version"));
+    }
+
+    #[test]
+    fn test_fitted_metric_error_forest_options() {
+        let opts = ForestOptions {
+            n_trees: 1000,
+            sample_size: 200,
+            max_tree_depth: None,
+            extension_level: 50,
+        };
+
+        let metric = BuiltinMetric::Forest(opts);
+
+        let analysis = Analysis::new(
+            vec![0.; FeaturesVersion::Version2.feature_count()],
+            FeaturesVersion::Version2,
+        )
+        .unwrap();
+        assert!(metric
+            .get_fitted_metric(&[&analysis])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("could not train the forest"));
+    }
+
+    #[test]
+    fn test_fitted_metric_error_weighted() {
+        let metric = BuiltinMetric::Weighted(Array2::eye(2));
+
+        let analysis = Analysis::new(
+            vec![0.; FeaturesVersion::Version2.feature_count()],
+            FeaturesVersion::Version2,
+        )
+        .unwrap();
+
+        assert!(metric
+            .get_fitted_metric(&[&analysis])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("provided distance matrix size ((2, 2)) is different from input seeds"));
+    }
+
+    #[test]
+    fn test_distance_fitted_metric() {
+        let seed = Song {
+            path: Path::new("seed").to_path_buf(),
+            analysis: Analysis::new(
+                vec![1.; FeaturesVersion::Version1.feature_count()],
+                FeaturesVersion::Version1,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+
+        let song = Song {
+            path: Path::new("song").to_path_buf(),
+            analysis: Analysis::new(
+                vec![5.; FeaturesVersion::Version1.feature_count()],
+                FeaturesVersion::Version1,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+
+        let metric = FittedMetric::new(FeaturesVersion::Version1, move |x: &Analysis| {
+            x.internal_analysis[0] + seed.analysis().internal_analysis[0]
+        });
+        assert_eq!(6., metric.distance(song));
+    }
+
+    #[test]
+    fn test_sort_by_version_mismatch() {
+        let first_analysis = Analysis::new(
+            vec![0.; FeaturesVersion::Version1.feature_count()],
+            FeaturesVersion::Version1,
+        )
+        .unwrap();
+
+        let second_analysis = Analysis::new(
+            vec![0.; FeaturesVersion::Version2.feature_count()],
+            FeaturesVersion::Version2,
+        )
+        .unwrap();
+
+        assert!(closest_to_songs(
+            &[&first_analysis],
+            &[&second_analysis],
+            BuiltinMetric::Euclidean,
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("cannot compare songs with different features version"));
+
+        assert!(song_to_song(
+            &[&first_analysis],
+            &[&second_analysis],
+            BuiltinMetric::Euclidean,
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("cannot compare songs with different features version"));
+    }
+
+    #[test]
+    fn test_song_to_song_empty_seeds() {
+        let candidate_song = Song {
+            path: Path::new("seed").to_path_buf(),
+            analysis: Analysis::new(
+                vec![1.; FeaturesVersion::Version1.feature_count()],
+                FeaturesVersion::Version1,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+
+        assert!(
+            song_to_song(&[], &[candidate_song], BuiltinMetric::Euclidean)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("empty initial pool")
+        );
+    }
+
+    struct TestMetric;
+
+    impl Metric for TestMetric {
+        fn get_fitted_metric(&self, seeds: &[&Analysis]) -> BlissResult<FittedMetric> {
+            if seeds.len() < 2 {
+                return Err(BlissError::ProviderError(String::from("test error")));
+            }
+            Ok(FittedMetric::new(FeaturesVersion::Version1, |_| 0.))
+        }
+    }
+
+    #[test]
+    #[should_panic = "test error"]
+    fn test_song_to_song_panic_metric() {
+        let song = Song {
+            path: Path::new("seed").to_path_buf(),
+            analysis: Analysis::new(
+                vec![1.; FeaturesVersion::Version1.feature_count()],
+                FeaturesVersion::Version1,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+
+        let seeds = &[&song, &song];
+        let candidate_songs = &[&song];
+        let _ = song_to_song(seeds, candidate_songs, TestMetric)
+            .unwrap()
+            .collect::<Vec<_>>();
     }
 }

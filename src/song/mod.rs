@@ -17,6 +17,7 @@ use crate::chroma::ChromaDesc;
 use crate::cue::CueInfo;
 #[cfg(feature = "analysis")]
 use crate::misc::LoudnessDesc;
+use crate::playlist::{BuiltinMetric, Metric};
 #[cfg(feature = "analysis")]
 use crate::temporal::BPMDesc;
 #[cfg(feature = "analysis")]
@@ -59,14 +60,10 @@ pub struct Song {
     pub disc_number: Option<i32>,
     /// Song's genre, read from the metadata
     pub genre: Option<String>,
-    /// bliss analysis results
+    /// bliss analysis results.
     pub analysis: Analysis,
     /// The song's duration
     pub duration: Duration,
-    /// Version of the features the song was analyzed with.
-    /// A simple integer that is bumped every time a breaking change
-    /// is introduced in the features.
-    pub features_version: FeaturesVersion,
     /// Populated only if the song was extracted from a larger audio file,
     /// through the use of a CUE sheet.
     /// By default, such a song's path would be
@@ -356,7 +353,7 @@ impl Analysis {
     /// the default distance for the FeaturesVersion.
     ///
     /// Will underperform if used over a large number of songs: for bulk
-    /// playlist generation, use [distance_metric](FeaturesVersion::distance_metric)
+    /// playlist generation, use [BuiltinMetric::Tuned]
     /// with a bulk-playlist generation function in the playlist module, such as
     /// [closest_to_songs](crate::playlist::closest_to_songs).
     ///
@@ -365,8 +362,8 @@ impl Analysis {
         if self.features_version != other.features_version {
             panic!("Mismatched features version between two songs or analysis");
         }
-        let distance_metric = self.features_version.distance_metric();
-        distance_metric(&self.as_arr1(), &other.as_arr1())
+        let distance_metric = BuiltinMetric::Tuned.get_fitted_metric(&[self]).unwrap();
+        distance_metric.distance(other)
     }
 }
 
@@ -511,13 +508,18 @@ impl Song {
     /// the default distance for the FeaturesVersion.
     ///
     /// Will underperform if used over a large number of songs: for bulk
-    /// playlist generation, use [distance_metric](FeaturesVersion::distance_metric)
+    /// playlist generation, use [BuiltinMetric::Tuned]
     /// with a bulk-playlist generation function in the playlist module, such as
     /// [closest_to_songs](crate::playlist::closest_to_songs).
     ///
     /// Panics if the songs' features have mismatched versions.
     pub fn distance(&self, other: &Song) -> f32 {
         self.analysis.distance(&other.analysis)
+    }
+
+    /// Return the [FeaturesVersion] of the song's analysis.
+    pub fn features_version(&self) -> FeaturesVersion {
+        self.analysis.features_version
     }
 }
 
@@ -587,7 +589,7 @@ mod tests {
         for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
             assert!(1e-5 > (x - y).abs());
         }
-        assert_eq!(FeaturesVersion::LATEST, song.features_version);
+        assert_eq!(FeaturesVersion::LATEST, song.features_version());
     }
 
     #[test]
@@ -629,7 +631,7 @@ mod tests {
         for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
             assert!(1e-5 > (x - y).abs());
         }
-        assert_eq!(FeaturesVersion::Version1, song.features_version);
+        assert_eq!(FeaturesVersion::Version1, song.features_version());
     }
 
     #[test]
@@ -643,7 +645,7 @@ mod tests {
         for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
             assert!(1e-5 > (x - y).abs(), "{}", (x - y).abs());
         }
-        assert_eq!(FeaturesVersion::LATEST, song.features_version);
+        assert_eq!(FeaturesVersion::LATEST, song.features_version());
     }
 
     #[test]
@@ -685,7 +687,7 @@ mod tests {
         for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
             assert!(0.1 > (x - y).abs(), "{}", (x - y).abs());
         }
-        assert_eq!(FeaturesVersion::LATEST, song.features_version);
+        assert_eq!(FeaturesVersion::LATEST, song.features_version());
     }
 
     #[test]
@@ -781,7 +783,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(4.472136, first_analysis.distance(&second_analysis));
+        assert_eq!(3.5, first_analysis.distance(&second_analysis));
     }
 
     #[test]
@@ -803,7 +805,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(4.472136, first_song.distance(&second_song));
+        assert_eq!(3.5, first_song.distance(&second_song));
     }
 
     #[test]
