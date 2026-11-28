@@ -2,7 +2,7 @@
 //!
 //! Upstreamed from the `mecomp-analysis` crate.
 
-use std::{f32::consts::SQRT_2, fs::File};
+use std::{f32::consts::SQRT_2, fs::File, time::Duration};
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
@@ -11,10 +11,9 @@ use symphonia::{
         audio::{layouts::CHANNEL_LAYOUT_STEREO, AudioSpec, GenericAudioBufferRef},
         codecs::audio::AudioDecoderOptions,
         errors::Error,
-        formats::probe::Hint,
-        formats::{FormatReader, TrackType},
+        formats::{probe::Hint, FormatReader, TrackType},
         io::{MediaSourceStream, MediaSourceStreamOptions},
-        meta::MetadataOptions,
+        meta::{MetadataOptions, StandardTag},
         units,
     },
     default::get_probe,
@@ -415,10 +414,53 @@ impl Decoder for SymphoniaDecoder {
     fn decode(path: &std::path::Path) -> BlissResult<PreAnalyzedSong> {
         // open the file
         let file = File::open(path).map_err(SymphoniaDecoderError::from)?;
+
+        let mut song = PreAnalyzedSong {
+            path: path.to_owned(),
+            ..Default::default()
+        };
+
         // create the media source stream
         let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
 
-        let source = SymphoniaSource::new(mss)?;
+        let mut source = SymphoniaSource::new(mss)?;
+
+        let mut metadata = source.format.metadata();
+
+        let metadatas: Vec<_> = std::iter::from_fn(|| metadata.pop()).collect();
+        // Iterate through the metadata, newest set first.
+        for m in metadatas.iter().chain(metadata.current()).rev() {
+            for tag in &m.media.tags {
+                let tag = &tag.std;
+                if let Some(t) = tag {
+                    match t {
+                        StandardTag::Artist(artist) if song.artist.is_none() => {
+                            song.artist = (!artist.trim().is_empty()).then(|| artist.to_string())
+                        }
+                        StandardTag::TrackTitle(title) if song.title.is_none() => {
+                            song.title = (!title.trim().is_empty()).then(|| title.to_string())
+                        }
+                        StandardTag::Album(album) if song.album.is_none() => {
+                            song.album = (!album.trim().is_empty()).then(|| album.to_string())
+                        }
+                        StandardTag::AlbumArtist(album_artist) if song.album_artist.is_none() => {
+                            song.album_artist =
+                                (!album_artist.trim().is_empty()).then(|| album_artist.to_string())
+                        }
+                        StandardTag::TrackNumber(track_number) if song.track_number.is_none() => {
+                            song.track_number = i32::try_from(*track_number).ok();
+                        }
+                        StandardTag::DiscNumber(disc_number) if song.disc_number.is_none() => {
+                            song.disc_number = i32::try_from(*disc_number).ok();
+                        }
+                        StandardTag::Genre(genre) if song.genre.is_none() => {
+                            song.genre = (!genre.trim().is_empty()).then(|| genre.to_string())
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
 
         // Convert the audio source into a mono channel
         let sample_rate = source.spec.rate();
@@ -431,11 +473,12 @@ impl Decoder for SymphoniaDecoder {
         // then we need to resample the audio source into 22050 Hz
         let resampled_array = Self::resample_mono_samples(mono_sample_array, sample_rate)?;
 
-        Ok(PreAnalyzedSong {
-            path: path.to_owned(),
-            sample_array: resampled_array,
-            ..Default::default()
-        })
+        let duration_seconds = resampled_array.len() as f32 / SAMPLE_RATE as f32;
+
+        song.sample_array = resampled_array;
+        song.duration = Duration::from_nanos((duration_seconds * 1e9_f32).round() as u64);
+
+        Ok(song)
     }
 }
 
@@ -690,6 +733,77 @@ mod tests {
             sample_array.len(), // + SAMPLE_RATE as usize,
             sample_array.capacity()
         );
+    }
+
+    #[cfg(feature = "symphonia-flac")]
+    #[test]
+    fn test_empty_tags() {
+        let song = Decoder::decode(Path::new("data/empty_tags.flac")).unwrap();
+        assert_eq!(song.artist, None);
+        assert_eq!(song.title, None);
+        assert_eq!(song.album, None);
+        assert_eq!(song.track_number, None);
+        assert_eq!(song.disc_number, None);
+        assert_eq!(song.genre, None);
+    }
+
+    #[cfg(feature = "symphonia-flac")]
+    #[test]
+    fn test_no_tags() {
+        let song = Decoder::decode(Path::new("data/no_tags.flac")).unwrap();
+        assert_eq!(song.artist, None);
+        assert_eq!(song.title, None);
+        assert_eq!(song.album, None);
+        assert_eq!(song.track_number, None);
+        assert_eq!(song.disc_number, None);
+        assert_eq!(song.genre, None);
+    }
+
+    #[test]
+    #[cfg(feature = "symphonia-flac")]
+    fn test_tags() {
+        let song = Decoder::decode(Path::new("data/duplicate_tags.flac")).unwrap();
+        assert_eq!(song.artist, Some(String::from("David TMX")));
+        assert_eq!(
+            song.album_artist,
+            Some(String::from("David TMX - Album Artist"))
+        );
+        assert_eq!(song.title, Some(String::from("Renaissance")));
+        assert_eq!(song.album, Some(String::from("Renaissance")));
+        assert_eq!(song.track_number, Some(2));
+        assert_eq!(song.disc_number, Some(1));
+        assert_eq!(song.genre, Some(String::from("Pop")));
+        // Test that there is less than 10ms of difference between what
+        // the song advertises and what we compute.
+        assert!((song.duration.as_millis() as f32 - 11070.).abs() < 10.);
+    }
+
+    #[test]
+    #[cfg(feature = "symphonia-mp3")]
+    fn test_special_tags() {
+        // This file has tags like `DISC: 02/05` and `TRACK: 06/24`.
+        let song = Decoder::decode(Path::new("data/special-tags.mp3")).unwrap();
+        assert_eq!(song.disc_number, Some(2));
+        assert_eq!(song.track_number, Some(6));
+    }
+
+    #[test]
+    #[cfg(feature = "symphonia-mp3")]
+    fn test_unsupported_tags_format() {
+        // This file has tags like `TRACK: 02test/05`. Symphonia parses it as `02`, and it's also
+        // okay.
+        let song = Decoder::decode(Path::new("data/unsupported-tags.mp3")).unwrap();
+        assert_eq!(song.track_number, Some(2));
+    }
+
+    #[test]
+    #[cfg(feature = "symphonia-mp3")]
+    #[ignore = "should not panic, but right now there's no way to skip invalid tags in symphonia"]
+    fn test_malformed_tags_still_decodes() {
+        let song = Decoder::decode(Path::new("data/malformed-id3v2.mp3")).unwrap();
+        // Test that there is less than 10ms of difference between what
+        // the song advertises and what we compute.
+        assert!((song.duration.as_millis() as f32 - 11070.).abs() < 10.);
     }
 
     #[cfg(all(

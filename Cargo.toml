@@ -1,6 +1,6 @@
 [package]
 name = "bliss-audio"
-version = "0.14.0"
+version = "0.14.1"
 build = "build.rs"
 authors = ["Polochon-street <polochonstreet@gmx.fr>"]
 edition = "2021"
@@ -62,6 +62,7 @@ symphonia-all = [
     "symphonia-ogg",
     "symphonia-vorbis",
     "symphonia-wav",
+    "symphonia-metadata",
 ]
 symphonia-flac = ["symphonia", "symphonia/flac"]
 symphonia-isomp4 = ["symphonia", "symphonia/isomp4"]
@@ -76,6 +77,7 @@ symphonia-wav = [
 ]
 symphonia-alac = ["symphonia", "symphonia/isomp4", "symphonia/alac"]
 symphonia-aiff = ["symphonia", "symphonia/aiff", "symphonia/pcm"]
+symphonia-metadata = ["symphonia", "symphonia/all-meta"]
 # Meta feature, not intended for public use
 _any_decoder = []
 

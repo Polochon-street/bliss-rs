@@ -156,7 +156,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
 name = "bliss-audio"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "adler32",
  "anyhow",
