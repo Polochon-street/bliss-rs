@@ -1,5 +1,14 @@
 # Changelog
 
+## bliss 0.14.0
+* Revamp playlist functions:
+  - Add `BuiltinMetric` enum to make it easier to choose common distance metrics.
+  - Retire `DistanceMetricBuilder`, `distance_metric`, `mahalanobis_distance_builder`.
+  - `closest_to_songs`, `song_to_song` and `playlist_from_custom` now error
+    out on empty seeds and return `BlissResult`.
+* Replace `Song::features_version` field by a function `Song::features_version()`.
+* Add a better default distance metric also for Version 1 features.
+
 ## bliss 0.13.1
 * Bump FFmpeg version.
 

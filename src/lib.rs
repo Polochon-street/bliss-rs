@@ -54,7 +54,7 @@ fn main() -> BlissResult<()> {
 use bliss_audio::decoder::Decoder as DecoderTrait;
 use bliss_audio::decoder::ffmpeg::FFmpegDecoder as Decoder;
 use bliss_audio::{
-    playlist::{closest_to_songs, euclidean_distance},
+    playlist::{closest_to_songs, BuiltinMetric},
     BlissResult, Song,
 };
 
@@ -66,10 +66,10 @@ fn main() -> BlissResult<()> {
     // Assuming there is a first song
     let first_song = songs.first().unwrap().to_owned();
 
-    closest_to_songs(&[first_song], &mut songs, &euclidean_distance);
+    let playlist = closest_to_songs(&[first_song], &songs, BuiltinMetric::Euclidean)?;
 
     println!("Playlist is:");
-    for song in songs {
+    for song in playlist {
         println!("{}", song.path.display());
     }
     Ok(())
@@ -121,15 +121,13 @@ pub mod utils;
 #[macro_use]
 extern crate serde;
 
-use ndarray::{arr1, Array1, Array2};
+use ndarray::{arr1, Array2};
 use strum::EnumCount;
 use thiserror::Error;
 
 #[cfg(feature = "analysis")]
 pub use song::decoder;
 pub use song::{Analysis, AnalysisIndex, AnalysisOptions, Song, NUMBER_FEATURES};
-
-use crate::playlist::mahalanobis_distance_builder;
 
 #[allow(dead_code)]
 /// The number of channels the raw samples must have to be analyzed by bliss-rs
@@ -168,13 +166,8 @@ impl FeaturesVersion {
     pub fn feature_weights(self) -> Array2<f32> {
         match self {
             FeaturesVersion::Version2 => Array2::from_diag(&arr1(&VERSION2_WEIGHTS)),
-            FeaturesVersion::Version1 => Array2::eye(self.feature_count()),
+            FeaturesVersion::Version1 => Array2::from_diag(&arr1(&VERSION1_WEIGHTS)),
         }
-    }
-
-    /// Distance metric that yields the best result with this features' version.
-    pub fn distance_metric(self) -> impl Fn(&Array1<f32>, &Array1<f32>) -> f32 {
-        mahalanobis_distance_builder(self.feature_weights())
     }
 
     /// Number of features for this version.
@@ -233,6 +226,30 @@ const VERSION2_WEIGHTS: [f32; 23] = [
     3. / 13.,
 ];
 
+const VERSION1_WEIGHTS: [f32; 20] = [
+    0.25, // tempo: beat tracker unreliable on onset-poor music. Pending confidence use.
+    1.,   // values below: zcr, timbral, loudness
+    1.,
+    1.,
+    1.,
+    1.,
+    1.,
+    1.,
+    1.,
+    1.,
+    // values below: chroma: harmony gets ~3 dims of total weight instead of 10
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+    3. / 10.,
+];
+
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 /// Umbrella type for bliss error types
 pub enum BlissError {
@@ -253,8 +270,6 @@ pub type BlissResult<T> = Result<T, BlissError>;
 
 #[cfg(test)]
 mod tests {
-    use ndarray::Array;
-
     use super::*;
 
     #[test]
@@ -266,27 +281,6 @@ mod tests {
         assert_eq!(
             FeaturesVersion::Version2.feature_weights().shape(),
             &[23, 23]
-        );
-    }
-
-    #[test]
-    fn test_distance_metric_features_version() {
-        let metric = FeaturesVersion::Version1.distance_metric();
-        assert_eq!(
-            metric(
-                &Array::from_vec(vec![0_f32; 20]),
-                &Array::from_vec(vec![1_f32; 20]),
-            ),
-            4.47213595
-        );
-
-        let metric = FeaturesVersion::Version2.distance_metric();
-        assert_eq!(
-            metric(
-                &Array::from_vec(vec![0_f32; 23]),
-                &Array::from_vec(vec![1_f32; 23]),
-            ),
-            3.4999998,
         );
     }
 
