@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn test_tags() {
-        let song = Decoder::decode(Path::new("data/s16_mono_22_5kHz.flac")).unwrap();
+        let song = Decoder::decode(Path::new("data/duplicate_tags.flac")).unwrap();
         assert_eq!(song.artist, Some(String::from("David TMX")));
         assert_eq!(
             song.album_artist,
@@ -398,6 +398,14 @@ mod tests {
         assert_eq!(song.track_number, Some(2));
         assert_eq!(song.disc_number, Some(1));
         assert_eq!(song.genre, Some(String::from("Pop")));
+        // Test that there is less than 10ms of difference between what
+        // the song advertises and what we compute.
+        assert!((song.duration.as_millis() as f32 - 11070.).abs() < 10.);
+    }
+
+    #[test]
+    fn test_malformed_tags_still_decodes() {
+        let song = Decoder::decode(Path::new("data/malformed-id3v2.mp3")).unwrap();
         // Test that there is less than 10ms of difference between what
         // the song advertises and what we compute.
         assert!((song.duration.as_millis() as f32 - 11070.).abs() < 10.);
@@ -420,6 +428,17 @@ mod tests {
 
     #[test]
     fn test_empty_tags() {
+        let song = Decoder::decode(Path::new("data/empty_tags.flac")).unwrap();
+        assert_eq!(song.artist, None);
+        assert_eq!(song.title, None);
+        assert_eq!(song.album, None);
+        assert_eq!(song.track_number, None);
+        assert_eq!(song.disc_number, None);
+        assert_eq!(song.genre, None);
+    }
+
+    #[test]
+    fn test_no_tags() {
         let song = Decoder::decode(Path::new("data/no_tags.flac")).unwrap();
         assert_eq!(song.artist, None);
         assert_eq!(song.title, None);
