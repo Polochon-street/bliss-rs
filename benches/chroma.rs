@@ -66,7 +66,7 @@ fn bench_normalize_feature_sequence(c: &mut Criterion) {
     });
 }
 
-#[cfg(all(feature = "ffmpeg", feature = "symphonia-flac"))]
+#[cfg(any(feature = "ffmpeg", feature = "symphonia-flac"))]
 fn bench_chroma_stft(c: &mut Criterion) {
     let mut group = c.benchmark_group("chroma/chroma_stft");
 
