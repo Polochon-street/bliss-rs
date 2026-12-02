@@ -229,7 +229,7 @@ impl Normalize for SpectralDesc {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct ZeroCrossingRateDesc {
-    values: Vec<u32>,
+    crossings_sum: usize,
     number_samples: usize,
 }
 
@@ -241,14 +241,14 @@ impl ZeroCrossingRateDesc {
 
     /// Count the number of zero-crossings for the current `chunk`.
     pub fn do_(&mut self, chunk: &[f32]) {
-        self.values.push(number_crossings(chunk));
+        self.crossings_sum += number_crossings(chunk);
         self.number_samples += chunk.len();
     }
 
     /// Sum the number of zero-crossings witnessed and divide by
     /// the total number of samples.
     pub fn get_value(&mut self) -> f32 {
-        self.normalize((self.values.iter().sum::<u32>()) as f32 / self.number_samples as f32)
+        self.normalize(self.crossings_sum as f32 / self.number_samples as f32)
     }
 }
 
