@@ -32,7 +32,7 @@ fn bench_pitch_tuning(c: &mut Criterion) {
         b.iter_with_setup(
             || pitch.clone(),
             |mut pitch| {
-                pitch_tuning(&mut pitch, 0.05, 12).unwrap();
+                pitch_tuning(pitch, 0.05, 12).unwrap();
             },
         );
     });
