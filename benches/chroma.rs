@@ -32,7 +32,7 @@ fn bench_pitch_tuning(c: &mut Criterion) {
         b.iter_with_setup(
             || pitch.clone(),
             |mut pitch| {
-                pitch_tuning(&mut pitch, 0.05, 12).unwrap();
+                pitch_tuning(pitch, 0.05, 12).unwrap();
             },
         );
     });
@@ -66,7 +66,7 @@ fn bench_normalize_feature_sequence(c: &mut Criterion) {
     });
 }
 
-#[cfg(all(feature = "ffmpeg", feature = "symphonia-flac"))]
+#[cfg(any(feature = "ffmpeg", feature = "symphonia-flac"))]
 fn bench_chroma_stft(c: &mut Criterion) {
     let mut group = c.benchmark_group("chroma/chroma_stft");
 
