@@ -177,11 +177,10 @@ fn extract_interval_features(chroma: &Array2<f64>, templates: &Array2<i32>) -> A
 fn normalize_feature_sequence(feature: &Array2<f64>) -> Array2<f64> {
     let mut normalized_sequence = feature.to_owned();
     for mut column in normalized_sequence.columns_mut() {
-        let mut sum = column.mapv(|x| x.abs()).sum();
-        if sum < 0.0001 {
-            sum = 1.;
+        let sum: f64 = column.iter().copied().map(f64::abs).sum();
+        if sum >= 0.0001 {
+            column /= sum;
         }
-        column /= sum;
     }
 
     normalized_sequence
@@ -203,8 +202,7 @@ fn chroma_filter(
     let ctroct = 5.0;
     let octwidth = 2.;
     let n_chroma_float = f64::from(n_chroma);
-    let n_chroma2 = (n_chroma_float / 2.0).round() as u32;
-    let n_chroma2_float = f64::from(n_chroma2);
+    let n_chroma2 = f64::from(n_chroma >> 1);
 
     let frequencies = Array::linspace(0., f64::from(sample_rate), n_fft + 1);
 
@@ -214,15 +212,9 @@ fn chroma_filter(
     freq_bins[0] = freq_bins[1] - 1.5 * n_chroma_float;
 
     let mut binwidth_bins = Array::ones(freq_bins.raw_dim());
-    binwidth_bins.slice_mut(s![0..freq_bins.len() - 1]).assign(
-        &(&freq_bins.slice(s![1..]) - &freq_bins.slice(s![..-1])).mapv(|x| {
-            if x <= 1. {
-                1.
-            } else {
-                x
-            }
-        }),
-    );
+    binwidth_bins
+        .slice_mut(s![0..freq_bins.len() - 1])
+        .assign(&(&freq_bins.slice(s![1..]) - &freq_bins.slice(s![..-1])).mapv(|x| x.max(1.)));
 
     let mut d: Array2<f64> = Array::zeros((n_chroma as usize, (freq_bins).len()));
     for (idx, mut row) in d.rows_mut().into_iter().enumerate() {
@@ -230,34 +222,26 @@ fn chroma_filter(
     }
     d = -d + &freq_bins;
 
-    d.mapv_inplace(|x| {
-        (x + n_chroma2_float + 10. * n_chroma_float) % n_chroma_float - n_chroma2_float
-    });
+    d.mapv_inplace(|x| (x + n_chroma2 + 10. * n_chroma_float) % n_chroma_float - n_chroma2);
     d = d / binwidth_bins;
     d.mapv_inplace(|x| (-0.5 * (2. * x) * (2. * x)).exp());
 
     let mut wts = d;
     // Normalize by computing the l2-norm over the columns
     for mut col in wts.columns_mut() {
-        let mut sum = col.mapv(|x| x * x).sum().sqrt();
-        if sum < f64::MIN_POSITIVE {
-            sum = 1.;
+        let sum = col.mapv(|x| x * x).sum().sqrt();
+        if sum >= f64::MIN_POSITIVE {
+            col /= sum;
         }
-        col /= sum;
     }
 
+    // Apply Gaussian tuning curve
     freq_bins.mapv_inplace(|x| (-0.5 * ((x / n_chroma_float - ctroct) / octwidth).powi(2)).exp());
 
     wts *= &freq_bins;
 
     // np.roll(), np bro
-    let mut uninit: Vec<f64> = vec![0.; (wts).len()];
-    unsafe {
-        uninit.set_len(wts.len());
-    }
-    let mut b = Array::from(uninit)
-        .into_shape_with_order(wts.dim())
-        .map_err(|e| BlissError::AnalysisError(format!("in chroma: {e}")))?;
+    let mut b = Array2::zeros(wts.dim());
     b.slice_mut(s![-3.., ..]).assign(&wts.slice(s![..3, ..]));
     b.slice_mut(s![..-3, ..]).assign(&wts.slice(s![3.., ..]));
 
@@ -332,21 +316,21 @@ fn pip_track(
 
 // Only use this with strictly positive `frequencies`.
 fn pitch_tuning(
-    frequencies: &mut Array1<f64>,
+    mut frequencies: Array1<f64>,
     resolution: f64,
     bins_per_octave: u32,
 ) -> BlissResult<f64> {
     if frequencies.is_empty() {
         return Ok(0.0);
     }
-    hz_to_octs_inplace(frequencies, 0.0, 12);
-    frequencies.mapv_inplace(|x| f64::from(bins_per_octave) * x % 1.0);
+    hz_to_octs_inplace(&mut frequencies, 0.0, 12);
+    frequencies.mapv_inplace(|x| (f64::from(bins_per_octave) * x).fract());
 
-    // Put everything between -0.5 and 0.5.
-    frequencies.mapv_inplace(|x| if x >= 0.5 { x - 1. } else { x });
+    // Wrap values from [0,1) to [-0.5, 0.5), then shift back up to [0,1)
+    frequencies.mapv_inplace(|x| if x >= 0.5 { x - 0.5 } else { x + 0.5 });
 
-    let indexes = ((frequencies.to_owned() - -0.5) / resolution).mapv(|x| x as usize);
-    let mut counts: Array1<usize> = Array::zeros(((0.5 - -0.5) / resolution) as usize);
+    let indexes = (frequencies / resolution).mapv(|x| x as usize);
+    let mut counts: Array1<usize> = Array::zeros(resolution.recip() as usize);
     for &idx in indexes.iter() {
         counts[idx] += 1;
     }
@@ -355,7 +339,7 @@ fn pitch_tuning(
         .map_err(|e| BlissError::AnalysisError(format!("in chroma: {e}")))?;
 
     // Return the bin with the most reoccuring frequency.
-    Ok((-50. + (100. * resolution * max_index as f64)) / 100.)
+    Ok((100. * resolution * max_index as f64 - 50.) / 100.)
 }
 
 fn estimate_tuning(
@@ -382,12 +366,12 @@ fn estimate_tuning(
         .quantile_axis_mut(Axis(0), n64(0.5), &Midpoint)
         .map_err(|e| BlissError::AnalysisError(format!("in chroma: {e}")))?
         .into_scalar();
-    let mut pitch = filtered_pitch
+    let pitch = filtered_pitch
         .iter()
         .zip(&filtered_mag)
         .filter_map(|(&p, &m)| if m >= threshold { Some(p.into()) } else { None })
         .collect::<Array1<f64>>();
-    pitch_tuning(&mut pitch, resolution, bins_per_octave)
+    pitch_tuning(pitch, resolution, bins_per_octave)
 }
 
 fn chroma_stft(
@@ -402,11 +386,10 @@ fn chroma_stft(
 
     raw_chroma = raw_chroma.dot(spectrum);
     for mut row in raw_chroma.columns_mut() {
-        let mut sum = row.mapv(|x| x.abs()).sum();
-        if sum < f64::MIN_POSITIVE {
-            sum = 1.;
+        let sum: f64 = row.iter().copied().map(f64::abs).sum();
+        if sum >= f64::MIN_POSITIVE {
+            row /= sum;
         }
-        row /= sum;
     }
     Ok(raw_chroma)
 }
@@ -446,7 +429,7 @@ pub mod bench {
 
     #[inline(always)]
     pub fn pitch_tuning(
-        frequencies: &mut Array1<f64>,
+        frequencies: Array1<f64>,
         resolution: f64,
         bins_per_octave: u32,
     ) -> BlissResult<f64> {
@@ -667,15 +650,15 @@ mod test {
     #[test]
     fn test_pitch_tuning() {
         let file = File::open("data/pitch-tuning.npy").unwrap();
-        let mut pitch = Array1::<f64>::read_npy(file).unwrap();
+        let pitch = Array1::<f64>::read_npy(file).unwrap();
 
-        assert_eq!(-0.1, pitch_tuning(&mut pitch, 0.05, 12).unwrap());
+        assert_eq!(-0.1, pitch_tuning(pitch, 0.05, 12).unwrap());
     }
 
     #[test]
     fn test_pitch_tuning_no_frequencies() {
-        let mut frequencies = arr1(&[]);
-        assert_eq!(0.0, pitch_tuning(&mut frequencies, 0.05, 12).unwrap());
+        let frequencies = arr1(&[]);
+        assert_eq!(0.0, pitch_tuning(frequencies, 0.05, 12).unwrap());
     }
 
     #[test]
@@ -707,6 +690,8 @@ mod test {
         let expected_filter = Array2::<f64>::read_npy(file).unwrap();
 
         let filter = chroma_filter(22050, 2048, 12, -0.1).unwrap();
+
+        assert!(filter.iter().all(|&x| x > 0.));
 
         for (expected, actual) in expected_filter.iter().zip(filter.iter()) {
             assert!(0.000000001 > (expected - actual).abs());
