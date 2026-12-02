@@ -5,17 +5,9 @@
 
 use ndarray::{arr1, Axis};
 
-use super::utils::{mean, Normalize};
+use crate::aubio::level_lin;
 
-/// Compute mean energy (level_lin)
-/// Transcribed from aubio/src/mathutils.c:328-340
-fn level_lin(data: &[f32]) -> f32 {
-    let mut energy = 0.0;
-    for &x in data {
-        energy += x * x;
-    }
-    energy / data.len() as f32
-}
+use super::utils::{mean, Normalize};
 
 /**
  * Loudness (in dB) detection object.
