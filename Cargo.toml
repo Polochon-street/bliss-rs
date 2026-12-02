@@ -95,6 +95,8 @@ strum = "0.28.0"
 strum_macros = "0.28.0"
 rcue = "0.1.3"
 extended-isolation-forest = { version = "0.2.3", default-features = false }
+fearless_simd = "1.2.0"
+fearless_simd_macros = "0.1.0"
 
 # Deps for the library feature
 serde = { version = "1.0.228", optional = true, features = ["derive"] }
