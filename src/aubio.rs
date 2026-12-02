@@ -1240,7 +1240,7 @@ fn next_power_of_two(a: usize) -> usize {
 
 /// Compute mean energy (sum of squares / length)
 /// Transcribed from aubio/src/mathutils.c:328-340, later updated with SIMD optimizations.
-fn level_lin(data: &[f32]) -> f32 {
+pub(crate) fn level_lin(data: &[f32]) -> f32 {
     let energy = crate::simd::dot(data, data);
 
     energy / data.len() as f32
