@@ -296,3 +296,14 @@ mod tests {
         assert_sync::<Song>();
     }
 }
+
+#[cfg(test)]
+mod test_utils {
+    #[track_caller]
+    pub fn assert_eq_with_tolerance(array1: &[f32], array2: &[f32], tolerance: f32) {
+        assert_eq!(array1.len(), array2.len());
+        for (x, y) in array1.iter().zip(array2) {
+            assert!(tolerance > (x - y).abs(), "{}", (x - y).abs());
+        }
+    }
+}

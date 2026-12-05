@@ -250,7 +250,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "ffmpeg")]
     use crate::decoder::ffmpeg::FFmpegDecoder;
-    use crate::FeaturesVersion;
+    use crate::{test_utils::assert_eq_with_tolerance, FeaturesVersion};
     #[cfg(feature = "ffmpeg")]
     use pretty_assertions::assert_eq;
 
@@ -263,6 +263,26 @@ mod tests {
             error,
             BlissError::DecodingError("empty audio file associated to CUE sheet".to_string())
         );
+    }
+
+    #[track_caller]
+    fn assert_eq_songs_with_tolerance(
+        mut expected_songs: Vec<Result<Song, BlissError>>,
+        actual_songs: Vec<Result<Song, BlissError>>,
+        tolerance: f32,
+    ) {
+        for (e, s) in expected_songs.iter_mut().zip(actual_songs.iter()) {
+            if let (Ok(expected_song), Ok(cue_song)) = (e, s) {
+                assert_eq_with_tolerance(
+                    &cue_song.analysis.as_vec(),
+                    &expected_song.analysis.as_vec(),
+                    tolerance,
+                );
+                // Here so the whole shebang can be asserted, without issues due to precision loss.
+                expected_song.analysis = cue_song.analysis.clone();
+            }
+        }
+        assert_eq!(expected_songs, actual_songs);
     }
 
     #[test]
@@ -407,7 +427,7 @@ mod tests {
                 ffmpeg::Error(2: No such file or directory).",
             ))),
         ];
-        assert_eq!(expected, songs);
+        assert_eq_songs_with_tolerance(expected, songs, 1e-6);
     }
 
     #[test]
@@ -512,10 +532,14 @@ mod tests {
                 FeaturesVersion::Version1,
             ),
         ];
+
         for ((path, analysis, features_version), song) in expected.into_iter().zip(songs) {
             let song = song.unwrap();
             assert_eq!(path, song.path);
-            assert_eq!(analysis, song.analysis);
+
+            for (x, y) in analysis.as_vec().iter().zip(song.analysis.as_vec().iter()) {
+                assert!(1e-6 > (x - y).abs(), "{}", (x - y).abs());
+            }
             assert_eq!(features_version, song.features_version());
         }
     }
@@ -662,6 +686,7 @@ mod tests {
                 ffmpeg::Error(2: No such file or directory).",
             ))),
         ];
-        assert_eq!(expected, songs);
+
+        assert_eq_songs_with_tolerance(expected, songs, 1e-6);
     }
 }
