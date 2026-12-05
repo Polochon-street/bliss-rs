@@ -531,6 +531,8 @@ mod tests {
     #[cfg(feature = "ffmpeg")]
     use crate::decoder::Decoder as DecoderTrait;
     #[cfg(feature = "ffmpeg")]
+    use crate::test_utils::assert_eq_with_tolerance;
+    #[cfg(feature = "ffmpeg")]
     use crate::FeaturesVersion;
     use pretty_assertions::assert_eq;
     #[cfg(feature = "ffmpeg")]
@@ -586,9 +588,7 @@ mod tests {
     fn test_analyze() {
         let (song, expected_analysis) = SONG_AND_EXPECTED_ANALYSIS;
         let song = Decoder::song_from_path(Path::new(song)).unwrap();
-        for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
-            assert!(1e-5 > (x - y).abs());
-        }
+        assert_eq_with_tolerance(&song.analysis.as_vec(), &expected_analysis, 1e-5);
         assert_eq!(FeaturesVersion::LATEST, song.features_version());
     }
 
@@ -628,9 +628,8 @@ mod tests {
             },
         )
         .unwrap();
-        for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
-            assert!(1e-5 > (x - y).abs());
-        }
+
+        assert_eq_with_tolerance(&song.analysis.as_vec(), &expected_analysis, 1e-5);
         assert_eq!(FeaturesVersion::Version1, song.features_version());
     }
 
@@ -642,9 +641,7 @@ mod tests {
         let (song, expected_analysis) = SONG_AND_EXPECTED_ANALYSIS;
         let song = SymphoniaDecoder::song_from_path(Path::new(song)).unwrap();
 
-        for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
-            assert!(1e-5 > (x - y).abs(), "{}", (x - y).abs());
-        }
+        assert_eq_with_tolerance(&song.analysis.as_vec(), &expected_analysis, 1e-5);
         assert_eq!(FeaturesVersion::LATEST, song.features_version());
     }
 
@@ -684,9 +681,7 @@ mod tests {
 
         let song = SymphoniaDecoder::song_from_path(Path::new(song)).unwrap();
 
-        for (x, y) in song.analysis.as_vec().iter().zip(expected_analysis) {
-            assert!(0.1 > (x - y).abs(), "{}", (x - y).abs());
-        }
+        assert_eq_with_tolerance(&song.analysis.as_vec(), &expected_analysis, 0.1);
         assert_eq!(FeaturesVersion::LATEST, song.features_version());
     }
 
@@ -710,29 +705,28 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "ffmpeg")]
-    fn test_debug_analysis() {
-        let song = Decoder::song_from_path("data/s16_mono_22_5kHz.flac").unwrap();
+    fn test_debug_analysis_v2() {
+        let analysis = Analysis::new(
+            vec![0.5; FeaturesVersion::Version2.feature_count()],
+            FeaturesVersion::Version2,
+        )
+        .unwrap();
         assert_eq!(
-            "Analysis (Version 2) { Tempo: 0.3846389, Zcr: -0.849141, MeanSpectralCentroid: -0.7548105, StdDeviationSpectralCentroid: -0.8790748, MeanSpectralRolloff: -0.63258266, StdDeviationSpectralRolloff: -0.7258959, MeanSpectralFlatness: -0.775738, StdDeviationSpectralFlatness: -0.8146726, MeanLoudness: 0.2716726, StdDeviationLoudness: 0.25779057, Chroma1: -0.34292513, Chroma2: -0.62803423, Chroma3: -0.28095096, Chroma4: 0.08686459, Chroma5: 0.24446082, Chroma6: -0.5723257, Chroma7: 0.23292065, Chroma8: 0.19981146, Chroma9: -0.58594406, Chroma10: -0.06784296, Chroma11: -0.06000763, Chroma12: -0.58485717, Chroma13: -0.07880378 } /* [0.3846389, -0.849141, -0.7548105, -0.8790748, -0.63258266, -0.7258959, -0.775738, -0.8146726, 0.2716726, 0.25779057, -0.34292513, -0.62803423, -0.28095096, 0.08686459, 0.24446082, -0.5723257, 0.23292065, 0.19981146, -0.58594406, -0.06784296, -0.06000763, -0.58485717, -0.07880378] */",
-            format!("{:?}", song.analysis),
+            "Analysis (Version 2) { Tempo: 0.5, Zcr: 0.5, MeanSpectralCentroid: 0.5, StdDeviationSpectralCentroid: 0.5, MeanSpectralRolloff: 0.5, StdDeviationSpectralRolloff: 0.5, MeanSpectralFlatness: 0.5, StdDeviationSpectralFlatness: 0.5, MeanLoudness: 0.5, StdDeviationLoudness: 0.5, Chroma1: 0.5, Chroma2: 0.5, Chroma3: 0.5, Chroma4: 0.5, Chroma5: 0.5, Chroma6: 0.5, Chroma7: 0.5, Chroma8: 0.5, Chroma9: 0.5, Chroma10: 0.5, Chroma11: 0.5, Chroma12: 0.5, Chroma13: 0.5 } /* [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] */",
+            format!("{:?}", analysis),
         );
     }
 
     #[test]
-    #[cfg(feature = "ffmpeg")]
     fn test_debug_analysis_v1() {
-        let song = Decoder::song_from_path_with_options(
-            "data/s16_mono_22_5kHz.flac",
-            AnalysisOptions {
-                features_version: FeaturesVersion::Version1,
-                ..Default::default()
-            },
+        let analysis = Analysis::new(
+            vec![0.5; FeaturesVersion::Version1.feature_count()],
+            FeaturesVersion::Version1,
         )
         .unwrap();
         assert_eq!(
-            "Analysis (Version 1) { Tempo: 0.3846389, Zcr: -0.849141, MeanSpectralCentroid: -0.7548105, StdDeviationSpectralCentroid: -0.8790748, MeanSpectralRolloff: -0.63258266, StdDeviationSpectralRolloff: -0.7258959, MeanSpectralFlatness: -0.775738, StdDeviationSpectralFlatness: -0.8146726, MeanLoudness: 0.2716726, StdDeviationLoudness: 0.25779057, Chroma1: -0.35661936, Chroma2: -0.63578653, Chroma3: -0.29593682, Chroma4: 0.06421304, Chroma5: 0.21852458, Chroma6: -0.581239, Chroma7: -0.9466835, Chroma8: -0.9481153, Chroma9: -0.9820945, Chroma10: -0.95968974 } /* [0.3846389, -0.849141, -0.7548105, -0.8790748, -0.63258266, -0.7258959, -0.775738, -0.8146726, 0.2716726, 0.25779057, -0.35661936, -0.63578653, -0.29593682, 0.06421304, 0.21852458, -0.581239, -0.9466835, -0.9481153, -0.9820945, -0.95968974] */",
-            format!("{:?}", song.analysis),
+            "Analysis (Version 1) { Tempo: 0.5, Zcr: 0.5, MeanSpectralCentroid: 0.5, StdDeviationSpectralCentroid: 0.5, MeanSpectralRolloff: 0.5, StdDeviationSpectralRolloff: 0.5, MeanSpectralFlatness: 0.5, StdDeviationSpectralFlatness: 0.5, MeanLoudness: 0.5, StdDeviationLoudness: 0.5, Chroma1: 0.5, Chroma2: 0.5, Chroma3: 0.5, Chroma4: 0.5, Chroma5: 0.5, Chroma6: 0.5, Chroma7: 0.5, Chroma8: 0.5, Chroma9: 0.5, Chroma10: 0.5 } /* [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] */",
+            format!("{:?}", analysis),
         );
     }
 
