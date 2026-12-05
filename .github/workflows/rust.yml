@@ -35,8 +35,6 @@ jobs:
       run: cargo test --verbose
     - name: Build documentation, same as docs.rs
       run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features=library,ffmpeg,symphonia
-    - name: Build benches
-      run: cargo bench --verbose --features=bench,symphonia-all,ffmpeg --no-run
     - name: Run example tests
       run: cargo test --verbose --examples
     - name: Build examples with library
@@ -57,6 +55,8 @@ jobs:
       run: cargo clippy --examples --features=serde,library,symphonia --no-default-features -- -D warnings
     - name: Test symphonia
       run: cargo test --features=symphonia-all
+    - name: Build benches
+      run: cargo bench --verbose --features=bench,symphonia-all,ffmpeg --no-run
     - name: Install emscripten
       run: rustup target add wasm32-unknown-emscripten && rustup install nightly && rustup component add rust-src --toolchain nightly && cd /tmp && git clone https://github.com/emscripten-core/emsdk.git && cd ./emsdk && ./emsdk install latest && ./emsdk activate latest
     - name: Build emscripten

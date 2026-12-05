@@ -244,18 +244,34 @@ impl BlissCueFile {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ffmpeg"))]
 mod tests {
-    #[cfg(feature = "ffmpeg")]
     use super::*;
-    #[cfg(feature = "ffmpeg")]
     use crate::decoder::ffmpeg::FFmpegDecoder;
-    use crate::FeaturesVersion;
-    #[cfg(feature = "ffmpeg")]
+    use crate::{test_utils::assert_eq_with_tolerance, FeaturesVersion};
     use pretty_assertions::assert_eq;
 
+    #[track_caller]
+    fn assert_eq_songs_with_tolerance(
+        mut expected_songs: Vec<Result<Song, BlissError>>,
+        actual_songs: Vec<Result<Song, BlissError>>,
+        tolerance: f32,
+    ) {
+        for (e, s) in expected_songs.iter_mut().zip(actual_songs.iter()) {
+            if let (Ok(expected_song), Ok(cue_song)) = (e, s) {
+                assert_eq_with_tolerance(
+                    &expected_song.analysis.as_vec(),
+                    &cue_song.analysis.as_vec(),
+                    tolerance,
+                );
+                // Here so the whole shebang can be asserted, without issues due to precision loss.
+                expected_song.analysis = cue_song.analysis.clone();
+            }
+        }
+        assert_eq!(expected_songs, actual_songs);
+    }
+
     #[test]
-    #[cfg(feature = "ffmpeg")]
     fn test_empty_cue() {
         let songs = BlissCue::<FFmpegDecoder>::songs_from_path("data/empty.cue").unwrap();
         let error = songs[0].to_owned().unwrap_err();
@@ -266,7 +282,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "ffmpeg")]
     fn test_cue_analysis() {
         let songs = BlissCue::<FFmpegDecoder>::songs_from_path("data/testcue.cue").unwrap();
         let expected = vec![
@@ -407,11 +422,10 @@ mod tests {
                 ffmpeg::Error(2: No such file or directory).",
             ))),
         ];
-        assert_eq!(expected, songs);
+        assert_eq_songs_with_tolerance(expected, songs, 1e-6);
     }
 
     #[test]
-    #[cfg(feature = "ffmpeg")]
     // Test that analyzing a CUE with old features indeed runs the analysis
     // with old features.
     fn test_cue_analysis_with_options() {
@@ -424,7 +438,7 @@ mod tests {
         )
         .unwrap();
         let expected = vec![
-            (
+            Ok((
                 Path::new("data/testcue.cue/CUE_TRACK001").to_path_buf(),
                 Analysis {
                     internal_analysis: vec![
@@ -452,8 +466,8 @@ mod tests {
                     features_version: FeaturesVersion::Version1,
                 },
                 FeaturesVersion::Version1,
-            ),
-            (
+            )),
+            Ok((
                 Path::new("data/testcue.cue/CUE_TRACK002").to_path_buf(),
                 Analysis {
                     internal_analysis: vec![
@@ -481,8 +495,8 @@ mod tests {
                     features_version: FeaturesVersion::Version1,
                 },
                 FeaturesVersion::Version1,
-            ),
-            (
+            )),
+            Ok((
                 Path::new("data/testcue.cue/CUE_TRACK003").to_path_buf(),
                 Analysis {
                     internal_analysis: vec![
@@ -510,18 +524,29 @@ mod tests {
                     features_version: FeaturesVersion::Version1,
                 },
                 FeaturesVersion::Version1,
-            ),
+            )),
+            Err(BlissError::DecodingError(String::from(
+                "while opening format for file 'data/not-existing.wav': \
+                        ffmpeg::Error(2: No such file or directory).",
+            ))),
         ];
-        for ((path, analysis, features_version), song) in expected.into_iter().zip(songs) {
-            let song = song.unwrap();
-            assert_eq!(path, song.path);
-            assert_eq!(analysis, song.analysis);
-            assert_eq!(features_version, song.features_version());
+
+        assert_eq!(expected.len(), songs.len());
+        for (expected, actual) in expected.into_iter().zip(songs) {
+            match (expected, actual) {
+                (Ok((path, analysis, features_version)), Ok(song)) => {
+                    assert_eq!(path, song.path);
+
+                    assert_eq_with_tolerance(&analysis.as_vec(), &song.analysis.as_vec(), 1e-6);
+                    assert_eq!(features_version, song.features_version());
+                }
+                (Err(e), Err(a)) => assert_eq!(e, a),
+                (e, a) => panic!("expected {e:?}, got {a:?}"),
+            }
         }
     }
 
     #[test]
-    #[cfg(feature = "ffmpeg")]
     fn test_cue_minimal() {
         let songs = BlissCue::<FFmpegDecoder>::songs_from_path("data/no-tags-cue.cue").unwrap();
         let expected = vec![
@@ -662,6 +687,7 @@ mod tests {
                 ffmpeg::Error(2: No such file or directory).",
             ))),
         ];
-        assert_eq!(expected, songs);
+
+        assert_eq_songs_with_tolerance(expected, songs, 1e-6);
     }
 }
