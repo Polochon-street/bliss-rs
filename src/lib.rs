@@ -296,3 +296,19 @@ mod tests {
         assert_sync::<Song>();
     }
 }
+
+#[cfg(test)]
+mod test_utils {
+    #[track_caller]
+    pub fn assert_eq_with_tolerance(expected: &[f32], actual: &[f32], tolerance: f32) {
+        assert_eq!(expected.len(), actual.len());
+        for (i, (x, y)) in expected.iter().zip(actual).enumerate() {
+            assert!(
+                tolerance > (x - y).abs(),
+                "difference exceeds tolerance for index {}: difference is {}",
+                i,
+                (x - y).abs()
+            );
+        }
+    }
+}
