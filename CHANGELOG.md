@@ -2,6 +2,7 @@
 
 ## bliss 0.14.1
 * Add tag support for Symphonia.
+* Optimize chroma and timbral features (courtesy of @AnthonyMichaelTDM)
 
 ## bliss 0.14.0
 * Revamp playlist functions:
