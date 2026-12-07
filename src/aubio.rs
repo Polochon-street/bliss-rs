@@ -12,20 +12,15 @@ use std::f32::consts::PI;
 /// Compute spectral centroid from FFT magnitudes (in bins)
 ///
 /// This is a direct transcription of aubio's cvec_centroid function from
-/// src/spectral/statistics.c
+/// src/spectral/statistics.c, later updated with SIMD optimizations.
 fn spectral_centroid(spec_norm: &[f32]) -> f32 {
-    let sum: f32 = spec_norm.iter().sum();
+    let (sum, weighted_sum) = crate::simd::sum_and_index_weighted_sum(spec_norm);
 
     if sum == 0.0 {
         return 0.0;
     }
 
-    let mut sc = 0.0;
-    for (j, &norm_value) in spec_norm.iter().enumerate() {
-        sc += j as f32 * norm_value;
-    }
-
-    sc / sum
+    weighted_sum / sum
 }
 
 /// Compute spectral rolloff from FFT magnitudes (in bins)
@@ -808,23 +803,13 @@ fn vec_rev(data: &mut [f32]) {
 
 /// Element-wise multiplication (weight)
 fn vec_weight(data: &mut [f32], weight: &[f32]) {
-    let length = data.len().min(weight.len());
-    for j in 0..length {
-        data[j] *= weight[j];
-    }
+    crate::simd::multiply(data, weight);
 }
 
 /// Compute autocorrelation
-/// Transcribed from aubio/src/mathutils.c:655-669
+/// Transcribed from aubio/src/mathutils.c:655-669, later updated with SIMD optimizations.
 fn vec_autocorr(input: &[f32], output: &mut [f32]) {
-    let length = input.len();
-    for i in 0..length {
-        let mut tmp = 0.0;
-        for j in i..length {
-            tmp += input[j - i] * input[j];
-        }
-        output[i] = tmp / (length - i) as f32;
-    }
+    crate::simd::lagged_cross_correlation(input, input, output);
 }
 
 /// Beat Tracking for BPM estimation
@@ -1254,12 +1239,10 @@ fn next_power_of_two(a: usize) -> usize {
 }
 
 /// Compute mean energy (sum of squares / length)
-/// Transcribed from aubio/src/mathutils.c:328-340
-fn level_lin(data: &[f32]) -> f32 {
-    let mut energy = 0.0;
-    for &x in data {
-        energy += x * x;
-    }
+/// Transcribed from aubio/src/mathutils.c:328-340, later updated with SIMD optimizations.
+pub(crate) fn level_lin(data: &[f32]) -> f32 {
+    let energy = crate::simd::dot(data, data);
+
     energy / data.len() as f32
 }
 
@@ -1446,5 +1429,153 @@ impl Tempo {
     /// Transcribed from aubio/src/tempo/tempo.c:232-234
     pub fn get_bpm(&self) -> f32 {
         self.bt.get_bpm()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn autocorr_reference(input: &[f32]) -> Vec<f32> {
+        let mut output = vec![0.0; input.len()];
+        let length = input.len();
+        for i in 0..length {
+            let mut tmp = 0.0;
+            for j in i..length {
+                tmp += input[j - i] * input[j];
+            }
+            output[i] = tmp / (length - i) as f32;
+        }
+        output
+    }
+
+    fn level_lin_reference(data: &[f32]) -> f32 {
+        let mut energy = 0.0;
+        for &x in data {
+            energy += x * x;
+        }
+        energy / data.len() as f32
+    }
+
+    fn spectral_centroid_reference(spec_norm: &[f32]) -> f32 {
+        let sum: f32 = spec_norm.iter().sum();
+
+        if sum == 0.0 {
+            return 0.0;
+        }
+
+        let mut sc = 0.0;
+        #[allow(clippy::cast_precision_loss)]
+        for (j, &norm_value) in spec_norm.iter().enumerate() {
+            sc += j as f32 * norm_value;
+        }
+
+        sc / sum
+    }
+
+    fn spectral_rolloff_reference(spec_norm: &[f32]) -> f32 {
+        let mut cumsum = 0.0;
+        let mut rollsum = 0.0;
+
+        // Compute sum of squared magnitudes
+        for &norm_value in spec_norm {
+            cumsum += norm_value * norm_value;
+        }
+
+        if cumsum == 0.0 {
+            return 0.0;
+        }
+
+        // Find bin where 95% of energy is reached
+        cumsum *= 0.95;
+        let mut j = 0;
+        while rollsum < cumsum && j < spec_norm.len() {
+            rollsum += spec_norm[j] * spec_norm[j];
+            j += 1;
+        }
+
+        j as f32
+    }
+
+    fn pseudo_random(n: usize) -> Vec<f32> {
+        let mut state = 0x2545_F491_u32;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_vec_autocorr_matches_reference() {
+        for n in [0, 1, 2, 7, 8, 9, 15, 16, 17, 100, 345] {
+            let input = pseudo_random(n);
+            let expected = autocorr_reference(&input);
+
+            let mut dispatched = vec![0.0; n];
+            vec_autocorr(&input, &mut dispatched);
+            for (a, b) in dispatched.iter().zip(&expected) {
+                assert!(
+                    (a - b).abs() <= 1e-4 * b.abs().max(1e-3),
+                    "n = {n}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_level_lin_matches_reference() {
+        for n in [1, 2, 7, 8, 9, 15, 16, 17, 100, 345] {
+            let input = pseudo_random(n);
+            let expected = level_lin_reference(&input);
+
+            for value in [level_lin(&input)] {
+                assert!(
+                    (value - expected).abs() <= 1e-4 * expected.abs().max(1e-3),
+                    "n = {n}: {value} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_spectral_centroid_matches_reference() {
+        for n in [1, 2, 7, 8, 9, 15, 16, 17, 100, 345] {
+            let input = pseudo_random(n);
+            let expected = spectral_centroid_reference(&input);
+
+            for value in [spectral_centroid(&input)] {
+                assert!(
+                    (value - expected).abs() <= 1e-4 * expected.abs().max(1e-3),
+                    "n = {n}: {value} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_spectral_rolloff_matches_reference() {
+        for n in [1, 2, 7, 8, 9, 15, 16, 17, 100, 345] {
+            let input = pseudo_random(n);
+            let expected = spectral_rolloff_reference(&input);
+
+            for value in [spectral_rolloff(&input)] {
+                assert!(
+                    (value - expected).abs() <= 1e-4 * expected.abs().max(1e-3),
+                    "n = {n}: {value} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_spectral_rolloff_at_95_percent_boundary() {
+        let mut input = vec![0.0; 256];
+        input[..19].fill(0.01);
+        input[255] = 0.01;
+
+        assert_eq!(spectral_rolloff_reference(&input), 19.0);
+        assert_eq!(spectral_rolloff(&input), 19.0);
     }
 }

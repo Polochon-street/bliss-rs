@@ -83,6 +83,7 @@ pub mod cue;
 #[cfg(feature = "library")]
 pub mod library;
 pub mod playlist;
+mod simd;
 mod song;
 
 #[cfg(all(feature = "analysis", not(feature = "bench")))]
